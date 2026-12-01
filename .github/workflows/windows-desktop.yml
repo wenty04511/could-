@@ -1,0 +1,49 @@
+name: Build Windows desktop app
+on:
+  push:
+    branches: [main]
+    paths:
+      - desktop-project.zip
+      - .github/workflows/windows-desktop.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare desktop source
+        shell: pwsh
+        run: |
+          Expand-Archive -Path desktop-project.zip -DestinationPath desktop -Force
+          New-Item -ItemType Directory -Force desktop/bin | Out-Null
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile desktop/bin/yt-dlp.exe
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile "$env:RUNNER_TEMP/ffmpeg.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP/ffmpeg.zip" -DestinationPath "$env:RUNNER_TEMP/ffmpeg" -Force
+          $ffmpeg = Get-ChildItem "$env:RUNNER_TEMP/ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe not found in FFmpeg archive" }
+          Copy-Item $ffmpeg.FullName desktop/bin/ffmpeg.exe
+          $ffprobe = Get-ChildItem "$env:RUNNER_TEMP/ffmpeg" -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if ($ffprobe) { Copy-Item $ffprobe.FullName desktop/bin/ffprobe.exe }
+          Invoke-WebRequest https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/LICENSE -OutFile desktop/bin/yt-dlp-LICENSE.txt
+          $fflicense = Get-ChildItem "$env:RUNNER_TEMP/ffmpeg" -Recurse -Include LICENSE,LICENSE.txt,COPYING.LGPLv2.1,COPYING.GPLv3 | Select-Object -First 1
+          if ($fflicense) { Copy-Item $fflicense.FullName desktop/bin/FFmpeg-LICENSE.txt }
+      - name: Install application packages
+        working-directory: desktop
+        run: npm install
+      - name: Build Windows installer
+        working-directory: desktop
+        run: npm run dist
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: download-station-windows-installer
+          path: desktop/dist/*.exe
+          if-no-files-found: error
+          retention-days: 30
