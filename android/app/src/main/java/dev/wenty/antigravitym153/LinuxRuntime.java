@@ -1,0 +1,347 @@
+package dev.wenty.antigravitym153;
+
+import android.content.Context;
+import android.system.Os;
+
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+final class LinuxRuntime {
+    private static final String DEBIAN_ROOTFS_URL = "https://github.com/CypherpunkArmory/UserLAnd-Assets-Debian/releases/download/v7.8.15/arm64-rootfs.tar.gz";
+    private static final String DEBIAN_ROOTFS_SHA256 = "cb764e4dfeaa65f782bb337d7780efe04810975b3f35b76c57cd16acd21d73df";
+    private static final String ANTIGRAVITY_URL = "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/2.9.0-4671306730438656/linux-arm/Antigravity%20IDE.tar.gz";
+
+    private final Context context;
+    private final File baseDir;
+    private final File rootfs;
+    private final File binaryDir;
+    private volatile Process desktopProcess;
+
+    LinuxRuntime(Context context) {
+        this.context = context.getApplicationContext();
+        baseDir = new File(context.getFilesDir(), "linux-runtime");
+        rootfs = new File(baseDir, "rootfs");
+        binaryDir = new File(context.getFilesDir(), "bin");
+    }
+
+    boolean isLinuxInstalled() {
+        return new File(rootfs, "bin/bash").isFile() && new File(rootfs, "usr/bin/apt-get").exists();
+    }
+
+    boolean isAntigravityInstalled() {
+        File marker = new File(rootfs, "opt/antigravity/launcher-path");
+        return marker.isFile();
+    }
+
+    void installLinux(Consumer<String> progress) throws Exception {
+        prepareProot();
+        if (!isLinuxInstalled()) {
+            if (!baseDir.exists() && !baseDir.mkdirs()) throw new IllegalStateException("无法创建运行目录");
+            File archive = new File(baseDir, "debian-arm64-rootfs.tar.gz");
+            download(DEBIAN_ROOTFS_URL, archive, DEBIAN_ROOTFS_SHA256, progress, "下载 Debian ARM64");
+            File staging = new File(baseDir, "rootfs-staging");
+            deleteTree(staging);
+            if (!staging.mkdirs()) throw new IllegalStateException("无法创建 Linux 文件系统目录");
+            progress.accept("解压 Debian ARM64 文件系统…");
+            extractTarGz(archive, staging, progress);
+            File etc = new File(staging, "etc");
+            if (!etc.exists()) etc.mkdirs();
+            writeText(new File(etc, "resolv.conf"), "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
+            File old = new File(baseDir, "rootfs-old");
+            deleteTree(old);
+            if (rootfs.exists() && !rootfs.renameTo(old)) throw new IllegalStateException("无法替换旧 Linux 文件系统");
+            if (!staging.renameTo(rootfs)) throw new IllegalStateException("无法启用新 Linux 文件系统");
+            deleteTree(old);
+            archive.delete();
+        }
+        progress.accept("安装 XFCE 桌面和 VNC 服务（首次安装会下载较多软件包）…");
+        runAndWait("export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends xfce4 tigervnc-standalone-server dbus-x11 ca-certificates fonts-liberation", progress, 45, TimeUnit.MINUTES);
+        progress.accept("Linux 桌面已安装。");
+    }
+
+    void installAntigravity(Consumer<String> progress) throws Exception {
+        prepareProot();
+        if (!isLinuxInstalled()) throw new IllegalStateException("请先安装 Linux 桌面。");
+        File archive = new File(baseDir, "antigravity-ide-arm64.tar.gz");
+        download(ANTIGRAVITY_URL, archive, null, progress, "下载 Google Antigravity Linux ARM64");
+        File appDir = new File(rootfs, "opt/antigravity");
+        deleteTree(appDir);
+        if (!appDir.mkdirs()) throw new IllegalStateException("无法创建 Antigravity 安装目录");
+        progress.accept("解压 Antigravity…");
+        extractTarGz(archive, appDir, progress);
+        archive.delete();
+        runAndWait("find /opt/antigravity -type f -name antigravity -print -quit > /opt/antigravity/launcher-path && test -s /opt/antigravity/launcher-path", progress, 5, TimeUnit.MINUTES);
+        progress.accept("Antigravity 安装完成。首次登录需要网络连接。");
+    }
+
+    void startDesktop(Consumer<String> progress) throws Exception {
+        prepareProot();
+        if (desktopProcess != null && desktopProcess.isAlive()) return;
+        String script = "set -e; export DISPLAY=:1 HOME=/root; mkdir -p /root/.cache /tmp/runtime-root; chmod 700 /tmp/runtime-root; "
+                + "Xtigervnc :1 -localhost -SecurityTypes None -geometry 1400x900 -depth 24 >/tmp/ag-vnc.log 2>&1 & "
+                + "sleep 3; dbus-launch --exit-with-session startxfce4 >/tmp/ag-xfce.log 2>&1 & "
+                + "sleep 8; APP=\\\"$(cat /opt/antigravity/launcher-path)\\\"; "
+                + "if [ ! -x \\\"$APP\\\" ]; then APP=\\\"/opt/antigravity$APP\\\"; fi; "
+                + "exec \\\"$APP\\\" --no-sandbox --disable-gpu";
+        Process startedProcess = startProot(script);
+        desktopProcess = startedProcess;
+        Thread output = new Thread(() -> streamProcess(startedProcess, progress), "antigravity-linux-output");
+        output.setDaemon(true);
+        output.start();
+        Thread.sleep(10_000);
+        if (!startedProcess.isAlive()) {
+            throw new IllegalStateException("Linux 桌面未能启动。请查看运行日志；常见原因是缺少 Linux 共享库或 Xvnc 未启动。");
+        }
+        progress.accept("桌面已启动，正在连接画面…");
+    }
+
+    void stopDesktop() {
+        Process process = desktopProcess;
+        desktopProcess = null;
+        if (process != null) {
+            process.destroy();
+            try {
+                if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                process.destroyForcibly();
+            }
+        }
+    }
+
+    private void runAndWait(String command, Consumer<String> progress, long timeout, TimeUnit unit) throws Exception {
+        Process process = startProot(command);
+        Thread output = new Thread(() -> streamProcess(process, progress), "antigravity-linux-install-log");
+        output.setDaemon(true);
+        output.start();
+        if (!process.waitFor(timeout, unit)) {
+            process.destroyForcibly();
+            throw new IllegalStateException("Linux 桌面软件安装超时。");
+        }
+        if (process.exitValue() != 0) throw new IllegalStateException("Linux 桌面安装失败，退出码 " + process.exitValue());
+    }
+
+    private Process startProot(String shellCommand) throws Exception {
+        if (!isLinuxInstalled()) throw new IllegalStateException("Debian 文件系统尚未安装。");
+        List<String> args = new ArrayList<>();
+        args.add(new File(binaryDir, "proot").getAbsolutePath());
+        args.add("-0");
+        args.add("--kill-on-exit");
+        args.add("-r"); args.add(rootfs.getAbsolutePath());
+        args.add("-b"); args.add("/dev");
+        args.add("-b"); args.add("/proc");
+        args.add("-b"); args.add("/sys");
+        args.add("-w"); args.add("/root");
+        args.add("/usr/bin/env"); args.add("-i");
+        args.add("HOME=/root"); args.add("USER=root"); args.add("LOGNAME=root");
+        args.add("LANG=C.UTF-8"); args.add("TERM=xterm-256color");
+        args.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        args.add("DISPLAY=:1");
+        args.add("/bin/bash"); args.add("-lc"); args.add(shellCommand);
+        ProcessBuilder builder = new ProcessBuilder(args);
+        builder.redirectErrorStream(true);
+        builder.environment().put("ANDROID_DATA", "/data");
+        builder.environment().put("ANDROID_ROOT", "/system");
+        return builder.start();
+    }
+
+    private void streamProcess(Process process, Consumer<String> progress) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (!trimmed.isEmpty()) progress.accept(trimmed.length() > 180 ? trimmed.substring(0, 180) : trimmed);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void prepareProot() throws Exception {
+        if (!binaryDir.exists() && !binaryDir.mkdirs()) throw new IllegalStateException("无法准备 PRoot。");
+        copyNative("libproot.so", new File(binaryDir, "proot"));
+        copyNative("libloader.so", new File(binaryDir, "loader"));
+        copyNative("libloader32.so", new File(binaryDir, "loader32"));
+        File libexec = new File(binaryDir, "libexec/proot");
+        if (!libexec.exists() && !libexec.mkdirs()) throw new IllegalStateException("无法准备 PRoot loader 目录。");
+        copyFile(new File(binaryDir, "loader"), new File(libexec, "loader"));
+        File loader32 = new File(binaryDir, "loader32");
+        if (loader32.isFile()) copyFile(loader32, new File(libexec, "loader32"));
+        chmod(new File(binaryDir, "proot"));
+        chmod(new File(libexec, "loader"));
+        if (loader32.isFile()) chmod(new File(libexec, "loader32"));
+    }
+
+    private void copyNative(String name, File destination) throws Exception {
+        File source = new File(context.getApplicationInfo().nativeLibraryDir, name);
+        if (!source.isFile()) throw new IllegalStateException("APK 缺少 ARM64 PRoot 文件：" + name);
+        if (!destination.isFile() || destination.length() != source.length()) copyFile(source, destination);
+    }
+
+    private static void copyFile(File source, File destination) throws Exception {
+        File parent = destination.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IllegalStateException("无法创建目录 " + parent);
+        try (InputStream input = new FileInputStream(source); FileOutputStream output = new FileOutputStream(destination)) {
+            byte[] buffer = new byte[128 * 1024];
+            int count;
+            while ((count = input.read(buffer)) >= 0) if (count > 0) output.write(buffer, 0, count);
+            output.getFD().sync();
+        }
+        chmod(destination);
+    }
+
+    private void download(String address, File destination, String sha256, Consumer<String> progress, String label) throws Exception {
+        File part = new File(destination.getAbsolutePath() + ".part");
+        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+        connection.setConnectTimeout(30_000);
+        connection.setReadTimeout(60_000);
+        connection.setInstanceFollowRedirects(true);
+        connection.setRequestProperty("User-Agent", "Antigravity-M153/0.1");
+        try {
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) throw new IllegalStateException(label + "失败，HTTP " + code);
+            long total = connection.getContentLengthLong();
+            MessageDigest digest = sha256 == null ? null : MessageDigest.getInstance("SHA-256");
+            try (InputStream input = connection.getInputStream(); FileOutputStream output = new FileOutputStream(part)) {
+                byte[] buffer = new byte[256 * 1024];
+                long received = 0;
+                long lastUpdate = 0;
+                int count;
+                while ((count = input.read(buffer)) >= 0) {
+                    if (count == 0) continue;
+                    output.write(buffer, 0, count);
+                    if (digest != null) digest.update(buffer, 0, count);
+                    received += count;
+                    if (received - lastUpdate >= 2 * 1024 * 1024 || received == total) {
+                        lastUpdate = received;
+                        String amount = formatBytes(received);
+                        String suffix = total > 0 ? " / " + formatBytes(total) : "";
+                        progress.accept("下载 " + label + "：" + amount + suffix);
+                    }
+                }
+                output.getFD().sync();
+            }
+            if (sha256 != null) {
+                String actual = toHex(digest.digest());
+                if (!actual.equalsIgnoreCase(sha256)) throw new IllegalStateException("Linux 镜像校验失败，已删除损坏文件。");
+            }
+            if (!part.renameTo(destination)) throw new IllegalStateException("无法保存下载文件。");
+        } catch (Exception e) {
+            part.delete();
+            throw e;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static void extractTarGz(File archive, File destination, Consumer<String> progress) throws Exception {
+        java.nio.file.Path root = destination.toPath().toAbsolutePath().normalize();
+        List<TarArchiveEntry> hardLinks = new ArrayList<>();
+        try (InputStream file = new FileInputStream(archive);
+             GzipCompressorInputStream gzip = new GzipCompressorInputStream(file);
+             TarArchiveInputStream tar = new TarArchiveInputStream(gzip)) {
+            TarArchiveEntry entry;
+            byte[] buffer = new byte[128 * 1024];
+            int entries = 0;
+            while ((entry = tar.getNextTarEntry()) != null) {
+                String name = entry.getName().replaceFirst("^\\./", "");
+                if (name.isEmpty() || name.equals(".")) continue;
+                java.nio.file.Path outputPath = root.resolve(name).normalize();
+                if (!outputPath.startsWith(root)) throw new IllegalStateException("压缩包路径无效。");
+                File output = outputPath.toFile();
+                if (entry.isDirectory()) {
+                    if (!output.exists() && !output.mkdirs()) throw new IllegalStateException("无法创建目录 " + name);
+                } else if (entry.isSymbolicLink()) {
+                    File parent = output.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    java.nio.file.Files.deleteIfExists(outputPath);
+                    java.nio.file.Path linkTarget = java.nio.file.Paths.get(entry.getLinkName());
+                    java.nio.file.Path resolvedTarget = linkTarget.isAbsolute()
+                            ? root.resolve(linkTarget.toString().replaceFirst("^/", "")).normalize()
+                            : outputPath.getParent().resolve(linkTarget).normalize();
+                    if (!resolvedTarget.startsWith(root)) throw new IllegalStateException("压缩包符号链接越界。");
+                    java.nio.file.Path relativeTarget = outputPath.getParent().relativize(resolvedTarget);
+                    Os.symlink(relativeTarget.toString(), output.getAbsolutePath());
+                } else if (entry.isLink()) {
+                    hardLinks.add(entry);
+                } else if (entry.isFile()) {
+                    File parent = output.getParentFile();
+                    if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IllegalStateException("无法创建目录 " + parent);
+                    try (FileOutputStream stream = new FileOutputStream(output)) {
+                        int count;
+                        while ((count = tar.read(buffer)) >= 0) if (count > 0) stream.write(buffer, 0, count);
+                    }
+                    output.setLastModified(entry.getModTime().getTime());
+                    chmodMode(output, entry.getMode());
+                }
+                entries++;
+                if (entries % 15000 == 0) progress.accept("解压 Linux 文件系统：" + entries + " 个文件…");
+            }
+        }
+        for (TarArchiveEntry entry : hardLinks) {
+            java.nio.file.Path outputPath = root.resolve(entry.getName()).normalize();
+            java.nio.file.Path sourcePath = root.resolve(entry.getLinkName()).normalize();
+            if (!outputPath.startsWith(root) || !sourcePath.startsWith(root)) throw new IllegalStateException("压缩包硬链接越界。");
+            File output = outputPath.toFile();
+            File source = sourcePath.toFile();
+            if (source.exists()) {
+                File parent = output.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                Os.link(source.getAbsolutePath(), output.getAbsolutePath());
+            }
+        }
+    }
+
+    private static void writeText(File file, String value) throws Exception {
+        File parent = file.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        java.nio.file.Files.deleteIfExists(file.toPath());
+        try (FileOutputStream output = new FileOutputStream(file)) {
+            output.write(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void chmod(File file) {
+        try { Os.chmod(file.getAbsolutePath(), 0755); } catch (Exception ignored) { file.setExecutable(true, true); }
+    }
+
+    private static void chmodMode(File file, int mode) {
+        try { Os.chmod(file.getAbsolutePath(), mode & 0777); } catch (Exception ignored) { file.setExecutable((mode & 0111) != 0, true); }
+    }
+
+    private static void deleteTree(File file) {
+        if (!file.exists()) return;
+        if (java.nio.file.Files.isDirectory(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            File[] children = file.listFiles();
+            if (children != null) for (File child : children) deleteTree(child);
+        }
+        file.delete();
+    }
+
+    private static String formatBytes(long count) {
+        if (count < 1024) return count + " B";
+        if (count < 1024 * 1024) return String.format(Locale.US, "%.1f KB", count / 1024.0);
+        if (count < 1024L * 1024L * 1024L) return String.format(Locale.US, "%.1f MB", count / 1024.0 / 1024.0);
+        return String.format(Locale.US, "%.2f GB", count / 1024.0 / 1024.0 / 1024.0);
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder result = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) result.append(String.format(Locale.US, "%02x", value & 0xff));
+        return result.toString();
+    }
+}

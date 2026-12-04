@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="color-scheme" content="dark">
+<title>Antigravity Linux Desktop</title>
+<style>
+html,body,#screen{margin:0;width:100%;height:100%;overflow:hidden;background:#10131a;color:#e8edf7;font:14px sans-serif}#status{position:fixed;z-index:3;left:12px;top:12px;padding:8px 12px;border-radius:12px;background:#202838cc;pointer-events:none}#screen canvas{touch-action:none}
+</style>
+</head>
+<body>
+<div id="status">正在连接 Linux 桌面…</div>
+<div id="screen"></div>
+<script type="module">
+import RFB from './novnc/core/rfb.js';
+const status = document.getElementById('status');
+try {
+  const rfb = new RFB(document.getElementById('screen'), 'ws://127.0.0.1:6080');
+  rfb.scaleViewport = true;
+  rfb.resizeSession = true;
+  rfb.showDotCursor = true;
+  rfb.addEventListener('connect', () => { status.textContent = '已连接 · 触控移动，双指缩放'; setTimeout(() => status.remove(), 3500); });
+  rfb.addEventListener('disconnect', (event) => { status.textContent = event.detail.clean ? '桌面已关闭' : '连接中断，请返回控制页重新启动'; });
+  rfb.addEventListener('credentialsrequired', () => { status.textContent = '服务器要求密码'; });
+  window.addEventListener('error', (event) => { status.textContent = '画面错误：' + event.message; });
+} catch (error) {
+  status.textContent = '连接失败：' + error.message;
+}
+</script>
+</body>
+</html>
