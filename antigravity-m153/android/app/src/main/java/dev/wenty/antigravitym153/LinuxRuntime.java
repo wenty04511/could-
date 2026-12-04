@@ -88,7 +88,7 @@ final class LinuxRuntime {
             }
             File etc = new File(staging, "etc");
             if (!etc.exists()) etc.mkdirs();
-            writeText(new File(etc, "resolv.conf"), "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
+            writeText(new File(etc, "resolv.conf"), "nameserver 223.5.5.5\nnameserver 119.29.29.29\n");
             File old = new File(baseDir, "rootfs-old");
             deleteTree(old);
             if (rootfs.exists() && !rootfs.renameTo(old)) throw new IllegalStateException("无法替换旧 Linux 文件系统");
@@ -97,7 +97,26 @@ final class LinuxRuntime {
             archive.delete();
         }
         progress.accept("安装 Electron / X11 运行时依赖（首次会下载软件包）…");
-        runAndWait("export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends " + X_RUNTIME_PACKAGES, progress, 45, TimeUnit.MINUTES);
+        String aptScript = String.join("\n",
+            "set -e",
+            "export DEBIAN_FRONTEND=noninteractive",
+            "echo '===== 环境 ====='; uname -a; id; df -h /tmp /var 2>/dev/null || true",
+            "mkdir -p /dev/shm /tmp; chmod 1777 /dev/shm /tmp 2>/dev/null || true",
+            "apt-get update || apt-get update",
+            "dpkg --configure -a || true",
+            "apt-get -f install -y || true",
+            "n=0",
+            "until apt-get install -y --no-install-recommends " + X_RUNTIME_PACKAGES + "; do",
+            "  n=$((n+1))",
+            "  echo \"===== apt 安装失败，第 $n 次，修复后重试 =====\"",
+            "  if [ \"$n\" -ge 4 ]; then echo APT_FAILED_AFTER_RETRIES; exit 1; fi",
+            "  apt-get update || true",
+            "  dpkg --configure -a || true",
+            "  apt-get -f install -y || true",
+            "  apt-get clean || true",
+            "done",
+            "echo APT_OK");
+        runAndWait(aptScript, progress, 60, TimeUnit.MINUTES);
         progress.accept("Linux 运行时已安装。");
     }
 
@@ -241,6 +260,10 @@ final class LinuxRuntime {
         args.add("-b"); args.add("/dev");
         args.add("-b"); args.add("/proc");
         args.add("-b"); args.add("/sys");
+        File shmDir = new File(baseDir, "shm");
+        if (!shmDir.exists()) shmDir.mkdirs();
+        try { Os.chmod(shmDir.getAbsolutePath(), 0777); } catch (Exception ignored) {}
+        args.add("-b"); args.add(shmDir.getAbsolutePath() + ":/dev/shm");
         args.add("-w"); args.add("/root");
         args.add("/usr/bin/env"); args.add("-i");
         args.add("HOME=/root"); args.add("USER=root"); args.add("LOGNAME=root");
@@ -299,46 +322,77 @@ final class LinuxRuntime {
 
     private void download(String address, File destination, String sha256, Consumer<String> progress, String label) throws Exception {
         File part = new File(destination.getAbsolutePath() + ".part");
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setConnectTimeout(30_000);
-        connection.setReadTimeout(60_000);
-        connection.setInstanceFollowRedirects(true);
-        connection.setRequestProperty("User-Agent", "Antigravity-M153/0.1");
-        try {
-            int code = connection.getResponseCode();
-            if (code < 200 || code >= 300) throw new IllegalStateException(label + "失败，HTTP " + code);
-            long total = connection.getContentLengthLong();
-            MessageDigest digest = sha256 == null ? null : MessageDigest.getInstance("SHA-256");
-            try (InputStream input = connection.getInputStream(); FileOutputStream output = new FileOutputStream(part)) {
-                byte[] buffer = new byte[256 * 1024];
-                long received = 0;
-                long lastUpdate = 0;
-                int count;
-                while ((count = input.read(buffer)) >= 0) {
-                    if (count == 0) continue;
-                    output.write(buffer, 0, count);
-                    if (digest != null) digest.update(buffer, 0, count);
-                    received += count;
-                    if (received - lastUpdate >= 2 * 1024 * 1024 || received == total) {
-                        lastUpdate = received;
-                        String amount = formatBytes(received);
-                        String suffix = total > 0 ? " / " + formatBytes(total) : "";
-                        progress.accept("下载 " + label + "：" + amount + suffix);
+        final int maxAttempts = 5;
+        Exception last = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            HttpURLConnection connection = null;
+            try {
+                long have = part.exists() ? part.length() : 0;
+                connection = (HttpURLConnection) new URL(address).openConnection();
+                connection.setConnectTimeout(30_000);
+                connection.setReadTimeout(60_000);
+                connection.setInstanceFollowRedirects(true);
+                connection.setRequestProperty("User-Agent", "Antigravity-M153/0.2");
+                if (have > 0) connection.setRequestProperty("Range", "bytes=" + have + "-");
+                int code = connection.getResponseCode();
+                boolean append;
+                long total;
+                if (have > 0 && code == 206) {
+                    append = true;
+                    total = have + connection.getContentLengthLong();
+                } else if (code >= 200 && code < 300) {
+                    append = false;
+                    have = 0;
+                    total = connection.getContentLengthLong();
+                } else {
+                    throw new IllegalStateException(label + "失败，HTTP " + code);
+                }
+                progress.accept("下载 " + label + "：从 " + formatBytes(have) + " 开始（第 " + attempt + "/" + maxAttempts + " 次）");
+                try (InputStream input = connection.getInputStream(); FileOutputStream output = new FileOutputStream(part, append)) {
+                    byte[] buffer = new byte[256 * 1024];
+                    long received = have;
+                    long lastUpdate = 0;
+                    int count;
+                    while ((count = input.read(buffer)) >= 0) {
+                        if (count == 0) continue;
+                        output.write(buffer, 0, count);
+                        received += count;
+                        if (received - lastUpdate >= 2 * 1024 * 1024 || (total > 0 && received == total)) {
+                            lastUpdate = received;
+                            String suffix = total > 0 ? " / " + formatBytes(total) : "";
+                            progress.accept("下载 " + label + "：" + formatBytes(received) + suffix);
+                        }
+                    }
+                    output.getFD().sync();
+                }
+                if (total > 0 && part.length() < total) {
+                    throw new IllegalStateException("下载未完成（" + formatBytes(part.length()) + " / " + formatBytes(total) + "）");
+                }
+                if (sha256 != null) {
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    try (InputStream verify = new FileInputStream(part)) {
+                        byte[] buffer = new byte[256 * 1024];
+                        int c;
+                        while ((c = verify.read(buffer)) >= 0) if (c > 0) md.update(buffer, 0, c);
+                    }
+                    if (!toHex(md.digest()).equalsIgnoreCase(sha256)) {
+                        part.delete();
+                        throw new IllegalStateException("Linux 镜像校验失败，已删除损坏文件。");
                     }
                 }
-                output.getFD().sync();
+                if (!part.renameTo(destination)) throw new IllegalStateException("无法保存下载文件。");
+                return;
+            } catch (Exception e) {
+                last = e;
+                progress.accept("下载 " + label + " 第 " + attempt + " 次中断：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + "，自动续传…");
+                if (attempt < maxAttempts) {
+                    try { Thread.sleep(2000L * attempt); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                }
+            } finally {
+                if (connection != null) connection.disconnect();
             }
-            if (sha256 != null) {
-                String actual = toHex(digest.digest());
-                if (!actual.equalsIgnoreCase(sha256)) throw new IllegalStateException("Linux 镜像校验失败，已删除损坏文件。");
-            }
-            if (!part.renameTo(destination)) throw new IllegalStateException("无法保存下载文件。");
-        } catch (Exception e) {
-            part.delete();
-            throw e;
-        } finally {
-            connection.disconnect();
         }
+        throw new IllegalStateException("下载 " + label + " 多次重试仍失败：" + (last == null ? "" : last.getMessage()), last);
     }
 
     private static void extractTarGz(File archive, File destination, Consumer<String> progress) throws Exception {

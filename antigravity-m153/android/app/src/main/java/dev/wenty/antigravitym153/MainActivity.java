@@ -30,11 +30,14 @@ public final class MainActivity extends Activity {
     private ProgressBar progress;
     private LinuxRuntime runtime;
     private final StringBuilder logBuffer = new StringBuilder();
+    private java.io.OutputStreamWriter diskLog;
+    private boolean diskLogReady;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         runtime = new LinuxRuntime(this);
+        requestStorageAccess();
         buildHome();
     }
 
@@ -167,6 +170,41 @@ public final class MainActivity extends Activity {
         // Keep the buffer bounded.
         if (logBuffer.length() > 8000) logBuffer.delete(0, logBuffer.length() - 8000);
         if (logView != null) logView.setText(logBuffer.toString());
+        writeDiskLine(line);
+    }
+
+    /** 把每一条日志同时追加写入 /sdcard/AntigravityM153/install.log，便于远程排查。 */
+    private synchronized void writeDiskLine(String line) {
+        try {
+            if (!diskLogReady) {
+                diskLogReady = true;
+                java.io.File dir = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "AntigravityM153");
+                dir.mkdirs();
+                java.io.File file = new java.io.File(dir, "install.log");
+                diskLog = new java.io.OutputStreamWriter(new java.io.FileOutputStream(file, true), java.nio.charset.StandardCharsets.UTF_8);
+                diskLog.write("\n===== 会话 " + new java.util.Date() + " =====\n");
+            }
+            diskLog.write(line);
+            diskLog.write("\n");
+            diskLog.flush();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 申请「所有文件访问」，用于把日志写到 /sdcard。失败不影响主流程。 */
+    private void requestStorageAccess() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
+                android.content.Intent intent = new android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(android.net.Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            }
+        } catch (Throwable t) {
+            try {
+                startActivity(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void setBusy(boolean busy) {
