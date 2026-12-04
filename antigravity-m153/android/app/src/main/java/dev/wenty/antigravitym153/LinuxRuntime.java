@@ -57,9 +57,20 @@ final class LinuxRuntime {
             download(DEBIAN_ROOTFS_URL, archive, DEBIAN_ROOTFS_SHA256, progress, "下载 Debian ARM64");
             File staging = new File(baseDir, "rootfs-staging");
             deleteTree(staging);
-            if (!staging.mkdirs()) throw new IllegalStateException("无法创建 Linux 文件系统目录");
+            try {
+                java.nio.file.Files.createDirectories(staging.toPath());
+            } catch (Exception e) {
+                throw new IllegalStateException("无法创建 Linux 文件系统目录（可用空间 " + formatBytes(baseDir.getUsableSpace()) + "）", e);
+            }
             progress.accept("解压 Debian ARM64 文件系统…");
-            extractTarGz(archive, staging, progress);
+            try {
+                extractTarGz(archive, staging, progress);
+            } catch (Exception e) {
+                throw new IllegalStateException("解压 Debian 文件系统失败（剩余空间 " + formatBytes(baseDir.getUsableSpace()) + "）：" + errorMessage(e), e);
+            }
+            if (!new File(staging, "bin/bash").isFile() || !new File(staging, "usr/bin/apt-get").exists()) {
+                throw new IllegalStateException("Debian 文件系统解压不完整，已保留下载文件，可重试安装。");
+            }
             File etc = new File(staging, "etc");
             if (!etc.exists()) etc.mkdirs();
             writeText(new File(etc, "resolv.conf"), "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
@@ -323,13 +334,22 @@ final class LinuxRuntime {
         try { Os.chmod(file.getAbsolutePath(), mode & 0777); } catch (Exception ignored) { file.setExecutable((mode & 0111) != 0, true); }
     }
 
-    private static void deleteTree(File file) {
-        if (!file.exists()) return;
-        if (java.nio.file.Files.isDirectory(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+    private static void deleteTree(File file) throws java.io.IOException {
+        java.nio.file.Path path = file.toPath();
+        if (!java.nio.file.Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        if (java.nio.file.Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             File[] children = file.listFiles();
-            if (children != null) for (File child : children) deleteTree(child);
+            if (children == null) throw new java.io.IOException("无法读取目录：" + file.getAbsolutePath());
+            for (File child : children) deleteTree(child);
         }
-        file.delete();
+        java.nio.file.Files.deleteIfExists(path);
+    }
+
+    private static String errorMessage(Throwable error) {
+        Throwable current = error;
+        while (current.getCause() != null && current.getCause() != current) current = current.getCause();
+        String message = current.getMessage();
+        return message == null || message.trim().isEmpty() ? current.getClass().getSimpleName() : message;
     }
 
     private static String formatBytes(long count) {
