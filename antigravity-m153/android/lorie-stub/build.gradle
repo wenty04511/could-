@@ -1,0 +1,22 @@
+// Compile-only stubs for a handful of hidden Android framework classes that
+// Termux:X11 (lorie) reaches through reference/reflection. They are never
+// packaged into the APK; the real framework versions are used at runtime.
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.termux.x11.stub'
+    compileSdk 35
+
+    defaultConfig {
+        minSdk 26
+    }
+
+    buildFeatures {
+        buildConfig false
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

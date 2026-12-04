@@ -8,8 +8,8 @@ android {
         applicationId 'dev.wenty.antigravitym153'
         minSdk 26
         targetSdk 34
-        versionCode 9
-        versionName '0.1.8'
+        versionCode 10
+        versionName '0.2.0'
     }
 
     packagingOptions {
@@ -23,6 +23,7 @@ android {
 }
 
 dependencies {
+    implementation project(':lorie')
     implementation 'androidx.webkit:webkit:1.12.1'
     implementation 'org.apache.commons:commons-compress:1.27.1'
     implementation 'org.java-websocket:Java-WebSocket:1.5.7'
