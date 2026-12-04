@@ -275,10 +275,9 @@ final class LinuxRuntime {
                 if (!outputPath.startsWith(root)) throw new IllegalStateException("压缩包路径无效。");
                 File output = outputPath.toFile();
                 if (entry.isDirectory()) {
-                    if (!output.exists() && !output.mkdirs()) throw new IllegalStateException("无法创建目录 " + name);
+                    ensureDirectory(root, outputPath);
                 } else if (entry.isSymbolicLink()) {
-                    File parent = output.getParentFile();
-                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    ensureDirectory(root, outputPath.getParent());
                     java.nio.file.Files.deleteIfExists(outputPath);
                     java.nio.file.Path linkTarget = java.nio.file.Paths.get(entry.getLinkName());
                     java.nio.file.Path resolvedTarget = linkTarget.isAbsolute()
@@ -290,8 +289,7 @@ final class LinuxRuntime {
                 } else if (entry.isLink()) {
                     hardLinks.add(entry);
                 } else if (entry.isFile()) {
-                    File parent = output.getParentFile();
-                    if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IllegalStateException("无法创建目录 " + parent);
+                    ensureDirectory(root, outputPath.getParent());
                     try (FileOutputStream stream = new FileOutputStream(output)) {
                         int count;
                         while ((count = tar.read(buffer)) >= 0) if (count > 0) stream.write(buffer, 0, count);
@@ -310,11 +308,34 @@ final class LinuxRuntime {
             File output = outputPath.toFile();
             File source = sourcePath.toFile();
             if (source.exists()) {
-                File parent = output.getParentFile();
-                if (parent != null && !parent.exists()) parent.mkdirs();
+                ensureDirectory(root, outputPath.getParent());
                 Os.link(source.getAbsolutePath(), output.getAbsolutePath());
             }
         }
+    }
+
+    private static java.nio.file.Path ensureDirectory(java.nio.file.Path root, java.nio.file.Path directory) throws Exception {
+        java.nio.file.Path normalized = directory.normalize();
+        if (!normalized.startsWith(root)) throw new IllegalStateException("压缩包目录越界。");
+        java.nio.file.Path current = root;
+        for (java.nio.file.Path part : root.relativize(normalized)) {
+            java.nio.file.Path next = current.resolve(part);
+            if (java.nio.file.Files.isSymbolicLink(next)) {
+                java.nio.file.Path target = java.nio.file.Files.readSymbolicLink(next);
+                java.nio.file.Path resolved = target.isAbsolute()
+                        ? root.resolve(target.toString().replaceFirst("^/", ""))
+                        : next.getParent().resolve(target);
+                next = resolved.normalize();
+                if (!next.startsWith(root)) throw new IllegalStateException("压缩包符号链接越界。");
+            }
+            if (!java.nio.file.Files.exists(next)) {
+                java.nio.file.Files.createDirectories(next);
+            } else if (!java.nio.file.Files.isDirectory(next)) {
+                throw new java.io.IOException("解压路径不是目录：" + next);
+            }
+            current = next;
+        }
+        return current;
     }
 
     private static void writeText(File file, String value) throws Exception {
