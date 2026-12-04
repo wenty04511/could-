@@ -30,14 +30,14 @@ final class LinuxRuntime {
     private final Context context;
     private final File baseDir;
     private final File rootfs;
-    private final File binaryDir;
+    private final File nativeLibraryDir;
     private volatile Process desktopProcess;
 
     LinuxRuntime(Context context) {
         this.context = context.getApplicationContext();
         baseDir = new File(context.getFilesDir(), "linux-runtime");
         rootfs = new File(baseDir, "rootfs");
-        binaryDir = new File(context.getFilesDir(), "bin");
+        nativeLibraryDir = new File(context.getApplicationInfo().nativeLibraryDir);
     }
 
     boolean isLinuxInstalled() {
@@ -151,7 +151,7 @@ final class LinuxRuntime {
     private Process startProot(String shellCommand) throws Exception {
         if (!isLinuxInstalled()) throw new IllegalStateException("Debian 文件系统尚未安装。");
         List<String> args = new ArrayList<>();
-        args.add(new File(binaryDir, "proot").getAbsolutePath());
+        args.add(new File(nativeLibraryDir, "libproot.so").getAbsolutePath());
         args.add("-0");
         args.add("--kill-on-exit");
         args.add("-r"); args.add(rootfs.getAbsolutePath());
@@ -169,6 +169,8 @@ final class LinuxRuntime {
         builder.redirectErrorStream(true);
         builder.environment().put("ANDROID_DATA", "/data");
         builder.environment().put("ANDROID_ROOT", "/system");
+        builder.environment().put("PROOT_LOADER", new File(nativeLibraryDir, "libloader.so").getAbsolutePath());
+        builder.environment().put("PROOT_LOADER_32", new File(nativeLibraryDir, "libloader32.so").getAbsolutePath());
         return builder.start();
     }
 
@@ -183,36 +185,11 @@ final class LinuxRuntime {
     }
 
     private void prepareProot() throws Exception {
-        if (!binaryDir.exists() && !binaryDir.mkdirs()) throw new IllegalStateException("无法准备 PRoot。");
-        copyNative("libproot.so", new File(binaryDir, "proot"));
-        copyNative("libloader.so", new File(binaryDir, "loader"));
-        copyNative("libloader32.so", new File(binaryDir, "loader32"));
-        File libexec = new File(binaryDir, "libexec/proot");
-        if (!libexec.exists() && !libexec.mkdirs()) throw new IllegalStateException("无法准备 PRoot loader 目录。");
-        copyFile(new File(binaryDir, "loader"), new File(libexec, "loader"));
-        File loader32 = new File(binaryDir, "loader32");
-        if (loader32.isFile()) copyFile(loader32, new File(libexec, "loader32"));
-        chmod(new File(binaryDir, "proot"));
-        chmod(new File(libexec, "loader"));
-        if (loader32.isFile()) chmod(new File(libexec, "loader32"));
-    }
-
-    private void copyNative(String name, File destination) throws Exception {
-        File source = new File(context.getApplicationInfo().nativeLibraryDir, name);
-        if (!source.isFile()) throw new IllegalStateException("APK 缺少 ARM64 PRoot 文件：" + name);
-        if (!destination.isFile() || destination.length() != source.length()) copyFile(source, destination);
-    }
-
-    private static void copyFile(File source, File destination) throws Exception {
-        File parent = destination.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IllegalStateException("无法创建目录 " + parent);
-        try (InputStream input = new FileInputStream(source); FileOutputStream output = new FileOutputStream(destination)) {
-            byte[] buffer = new byte[128 * 1024];
-            int count;
-            while ((count = input.read(buffer)) >= 0) if (count > 0) output.write(buffer, 0, count);
-            output.getFD().sync();
+        String[] required = {"libproot.so", "libloader.so", "libloader32.so"};
+        for (String name : required) {
+            File binary = new File(nativeLibraryDir, name);
+            if (!binary.isFile()) throw new IllegalStateException("APK 缺少 ARM64 PRoot 文件：" + name);
         }
-        chmod(destination);
     }
 
     private void download(String address, File destination, String sha256, Consumer<String> progress, String label) throws Exception {
