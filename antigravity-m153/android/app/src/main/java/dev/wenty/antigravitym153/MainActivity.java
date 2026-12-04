@@ -138,7 +138,7 @@ public final class MainActivity extends Activity {
         WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                 .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
                 .build();
-        desktop.setWebViewClient(new androidx.webkit.WebViewAssetLoader.WebViewClient() {
+        desktop.setWebViewClient(new androidx.webkit.WebViewClientCompat() {
             @Override public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, android.webkit.WebResourceRequest request) {
                 return loader.shouldInterceptRequest(request.getUrl());
             }
