@@ -27,11 +27,26 @@ final class LinuxRuntime {
     private static final String DEBIAN_ROOTFS_SHA256 = "cb764e4dfeaa65f782bb337d7780efe04810975b3f35b76c57cd16acd21d73df";
     private static final String ANTIGRAVITY_URL = "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/2.9.0-4671306730438656/linux-arm/Antigravity%20IDE.tar.gz";
 
+    // Electron/Chromium runtime libraries Antigravity needs inside the container.
+    // Debian 13 "trixie" renamed many libraries with the t64 suffix.
+    private static final String X_RUNTIME_PACKAGES =
+            "libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 "
+            + "libcairo2 libcups2t64 libdbus-1-3 libdrm2 libexpat1 libgbm1 "
+            + "libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 "
+            + "libsecret-1-0 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 "
+            + "libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 libxss1 "
+            + "libxtst6 fonts-liberation ca-certificates xdg-utils xkb-data";
+
+    // Display number used by the built-in Xlorie X server. The socket lives at
+    // <rootfs>/tmp/.X11-unix/X0, which is exactly /tmp/.X11-unix/X0 inside proot.
+    private static final String DISPLAY = ":0";
+
     private final Context context;
     private final File baseDir;
     private final File rootfs;
     private final File nativeLibraryDir;
     private volatile Process desktopProcess;
+    private volatile Process xServerProcess;
 
     LinuxRuntime(Context context) {
         this.context = context.getApplicationContext();
@@ -81,9 +96,9 @@ final class LinuxRuntime {
             deleteTree(old);
             archive.delete();
         }
-        progress.accept("安装 XFCE 桌面和 VNC 服务（首次安装会下载较多软件包）…");
-        runAndWait("export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends xfce4 tigervnc-standalone-server dbus-x11 ca-certificates fonts-liberation", progress, 45, TimeUnit.MINUTES);
-        progress.accept("Linux 桌面已安装。");
+        progress.accept("安装 Electron / X11 运行时依赖（首次会下载软件包）…");
+        runAndWait("export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends " + X_RUNTIME_PACKAGES, progress, 45, TimeUnit.MINUTES);
+        progress.accept("Linux 运行时已安装。");
     }
 
     void installAntigravity(Consumer<String> progress) throws Exception {
@@ -101,38 +116,96 @@ final class LinuxRuntime {
         progress.accept("Antigravity 安装完成。首次登录需要网络连接。");
     }
 
-    void startDesktop(Consumer<String> progress) throws Exception {
-        prepareProot();
-        if (desktopProcess != null && desktopProcess.isAlive()) return;
-        String script = "set -e; export DISPLAY=:1 HOME=/root; mkdir -p /root/.cache /tmp/runtime-root; chmod 700 /tmp/runtime-root; "
-                + "Xtigervnc :1 -localhost -SecurityTypes None -geometry 1400x900 -depth 24 >/tmp/ag-vnc.log 2>&1 & "
-                + "sleep 3; dbus-launch --exit-with-session startxfce4 >/tmp/ag-xfce.log 2>&1 & "
-                + "sleep 8; APP=\\\"$(cat /opt/antigravity/launcher-path)\\\"; "
-                + "if [ ! -x \\\"$APP\\\" ]; then APP=\\\"/opt/antigravity$APP\\\"; fi; "
-                + "exec \\\"$APP\\\" --no-sandbox --disable-gpu";
-        Process startedProcess = startProot(script);
-        desktopProcess = startedProcess;
-        Thread output = new Thread(() -> streamProcess(startedProcess, progress), "antigravity-linux-output");
+    /** Starts the built-in Xlorie X server as a separate app_process child. */
+    void startXServer(Consumer<String> progress) throws Exception {
+        if (xServerProcess != null && xServerProcess.isAlive()) return;
+        if (!isLinuxInstalled()) throw new IllegalStateException("请先安装 Linux 运行时。");
+
+        File tmp = new File(rootfs, "tmp");
+        File x11unix = new File(tmp, ".X11-unix");
+        prepareX11Tmp(tmp, x11unix);
+
+        File lib = new File(nativeLibraryDir, "libXlorie.so");
+        if (!lib.isFile()) throw new IllegalStateException("APK 缺少 libXlorie.so");
+        String apk = context.getApplicationInfo().sourceDir;
+
+        List<String> args = new ArrayList<>();
+        args.add("/system/bin/app_process");
+        args.add("/");
+        args.add("--nice-name=termux-x11");
+        args.add("com.termux.x11.CmdEntryPoint");
+        args.add(DISPLAY);
+
+        ProcessBuilder builder = new ProcessBuilder(args);
+        builder.redirectErrorStream(true);
+        builder.environment().put("CLASSPATH", apk);
+        builder.environment().put("XORIE_LIB", lib.getAbsolutePath());
+        builder.environment().put("TMPDIR", tmp.getAbsolutePath());
+        builder.environment().put("XKB_CONFIG_ROOT", new File(rootfs, "usr/share/X11/xkb").getAbsolutePath());
+        builder.environment().put("ANDROID_DATA", "/data");
+        builder.environment().put("ANDROID_ROOT", "/system");
+        Process process = builder.start();
+        xServerProcess = process;
+        File log = new File(baseDir, "xserver.log");
+        Thread output = new Thread(() -> streamProcess(process, progress, null, log), "xlorie-xserver-log");
         output.setDaemon(true);
         output.start();
-        Thread.sleep(10_000);
-        if (!startedProcess.isAlive()) {
-            throw new IllegalStateException("Linux 桌面未能启动。请查看运行日志；常见原因是缺少 Linux 共享库或 Xvnc 未启动。");
-        }
-        progress.accept("桌面已启动，正在连接画面…");
+        Thread.sleep(1200);
+        if (!process.isAlive())
+            throw new IllegalStateException("X 服务器启动失败，详见日志 " + log.getAbsolutePath());
+        progress.accept("X 服务器已启动（" + DISPLAY + "）。");
+    }
+
+    private static void prepareX11Tmp(File tmp, File x11unix) throws Exception {
+        if (!tmp.exists() && !tmp.mkdirs()) throw new IllegalStateException("无法创建容器 /tmp：" + tmp);
+        if (!x11unix.exists() && !x11unix.mkdirs()) throw new IllegalStateException("无法创建 .X11-unix 目录：" + x11unix);
+        File[] locks = tmp.listFiles((dir, name) -> name.startsWith(".X") && name.endsWith("-lock"));
+        if (locks != null) for (File lock : locks) lock.delete();
+        File sock = new File(x11unix, "X0");
+        if (sock.exists()) sock.delete();
+        try { Os.chmod(tmp.getAbsolutePath(), 0777); } catch (Exception ignored) {}
+        try { Os.chmod(x11unix.getAbsolutePath(), 0777); } catch (Exception ignored) {}
+    }
+
+    /** Runs Antigravity itself inside proot against the running X server. */
+    void startAntigravity(Consumer<String> progress) throws Exception {
+        prepareProot();
+        if (!isLinuxInstalled()) throw new IllegalStateException("请先安装 Linux 运行时。");
+        if (!isAntigravityInstalled()) throw new IllegalStateException("请先下载 Antigravity。");
+        if (desktopProcess != null && desktopProcess.isAlive()) return;
+
+        String script = "set -e; export DISPLAY=" + DISPLAY + " HOME=/root XDG_RUNTIME_DIR=/tmp/runtime-root; "
+                + "mkdir -p /root/.cache /tmp/runtime-root; chmod 700 /tmp/runtime-root; "
+                + "APP=\"$(cat /opt/antigravity/launcher-path)\"; "
+                + "if [ ! -x \"$APP\" ]; then APP=\"/opt/antigravity$APP\"; fi; "
+                + "exec \"$APP\" --no-sandbox --disable-gpu --disable-dev-shm-usage --disable-software-rasterizer";
+        Process startedProcess = startProot(script);
+        desktopProcess = startedProcess;
+        File log = new File(baseDir, "antigravity.log");
+        Thread output = new Thread(() -> streamProcess(startedProcess, progress, null, log), "antigravity-linux-output");
+        output.setDaemon(true);
+        output.start();
+        Thread.sleep(8000);
+        if (!startedProcess.isAlive())
+            throw new IllegalStateException("Antigravity 未能启动，详见日志 " + log.getAbsolutePath());
+        progress.accept("Antigravity 已启动。");
     }
 
     void stopDesktop() {
-        Process process = desktopProcess;
+        killProcess(xServerProcess);
+        xServerProcess = null;
+        killProcess(desktopProcess);
         desktopProcess = null;
-        if (process != null) {
-            process.destroy();
-            try {
-                if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                process.destroyForcibly();
-            }
+    }
+
+    private static void killProcess(Process process) {
+        if (process == null) return;
+        process.destroy();
+        try {
+            if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
         }
     }
 
@@ -173,7 +246,7 @@ final class LinuxRuntime {
         args.add("HOME=/root"); args.add("USER=root"); args.add("LOGNAME=root");
         args.add("LANG=C.UTF-8"); args.add("TERM=xterm-256color");
         args.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-        args.add("DISPLAY=:1");
+        args.add("DISPLAY=" + DISPLAY);
         args.add("/bin/bash"); args.add("-lc"); args.add(shellCommand);
         ProcessBuilder builder = new ProcessBuilder(args);
         builder.redirectErrorStream(true);

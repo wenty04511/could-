@@ -198,6 +198,20 @@ public class CmdEntryPoint extends ICmdEntryInterface.Stub {
     private static void initEntryPoint() {
         ctx = createContext();
 
+        // When the X server is launched as an app_process child we point this at the
+        // installed APK's extracted libXlorie.so. Loading that absolute file path is
+        // far more reliable than resolving the library through the classloader, which
+        // is not guaranteed to expose native libraries for a plain app_process run.
+        String override = System.getenv("XORIE_LIB");
+        if (override != null && !override.isEmpty()) {
+            try {
+                System.load(override);
+                return;
+            } catch (Throwable e) {
+                Log.e("CmdEntryPoint", "Failed to dlopen XORIE_LIB " + override, e);
+            }
+        }
+
         String path = "lib/" + (android.os.Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS[0] : Build.SUPPORTED_32_BIT_ABIS[0]) + "/libXlorie.so";
         ClassLoader loader = CmdEntryPoint.class.getClassLoader();
         URL res = loader != null ? loader.getResource(path) : null;
