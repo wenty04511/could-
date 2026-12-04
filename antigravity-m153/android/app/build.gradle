@@ -8,8 +8,8 @@ android {
         applicationId 'dev.wenty.antigravitym153'
         minSdk 26
         targetSdk 34
-        versionCode 13
-        versionName '0.2.3'
+        versionCode 14
+        versionName '0.2.4'
     }
 
     packagingOptions {

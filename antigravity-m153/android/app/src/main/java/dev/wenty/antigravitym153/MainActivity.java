@@ -29,6 +29,7 @@ public final class MainActivity extends Activity {
     private TextView logView;
     private ProgressBar progress;
     private LinuxRuntime runtime;
+    private volatile String lastWebUrl;
     private final StringBuilder logBuffer = new StringBuilder();
     private java.io.OutputStreamWriter diskLog;
     private boolean diskLogReady;
@@ -55,7 +56,7 @@ public final class MainActivity extends Activity {
         root.addView(title, new LinearLayout.LayoutParams(-1, dp(56)));
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("在手机内用原生 X 服务器运行 Google 官方 Antigravity IDE（Electron）。首次安装会下载约 380 MB 的 Linux 基础环境，随后安装运行时依赖并下载 IDE。建议使用 Wi-Fi。所有文件保存在本应用空间。" );
+        subtitle.setText("通过手机浏览器打开 Google Antigravity 网页版（可全屏、随手机旋转）。首次安装会下载约 380 MB 的 Linux 基础环境，随后安装运行时依赖并下载 IDE。建议使用 Wi-Fi。所有文件保存在本应用空间。" );
         subtitle.setTextSize(14);
         subtitle.setTextColor(Color.rgb(190, 199, 216));
         root.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
@@ -75,8 +76,8 @@ public final class MainActivity extends Activity {
 
         addAction("1 · 安装 Debian Linux 运行时", () -> runTask(() -> runtime.installLinux(this::report)));
         addAction("2 · 下载 Google Antigravity ARM64", () -> runTask(() -> runtime.installAntigravity(this::report)));
-        addAction("3 · 启动 Antigravity", () -> runTask(this::startDesktop));
-        addAction("显示画面", this::launchDisplay);
+        addAction("3 · 启动 Antigravity（在浏览器打开）", () -> runTask(this::startWeb));
+        addAction("显示画面", this::openWeb);
         addAction("停止", this::stopDesktop);
 
         TextView logTitle = new TextView(this);
@@ -123,6 +124,32 @@ public final class MainActivity extends Activity {
                 main.post(() -> setBusy(false));
             }
         });
+    }
+
+    private void startWeb() throws Exception {
+        if (!runtime.isLinuxInstalled() || !runtime.isAntigravityInstalled()) {
+            throw new IllegalStateException("请先完成前两步安装。");
+        }
+        report("启动 Antigravity 网页服务（可能需要十几秒）…");
+        String url = runtime.startAntigravityWeb(this::report);
+        lastWebUrl = url;
+        report("网页服务已就绪，正在用浏览器打开：" + url);
+        main.post(this::openWeb);
+    }
+
+    private void openWeb() {
+        String url = lastWebUrl;
+        if (url == null || url.trim().isEmpty()) {
+            report("请先点“3 · 启动 Antigravity（在浏览器打开）”。");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            report("无法打开浏览器：" + e);
+        }
     }
 
     private void startDesktop() throws Exception {

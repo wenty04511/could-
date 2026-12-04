@@ -47,6 +47,8 @@ final class LinuxRuntime {
     private final File nativeLibraryDir;
     private volatile Process desktopProcess;
     private volatile Process xServerProcess;
+    private volatile Process webProcess;
+    private volatile String webUrl;
 
     LinuxRuntime(Context context) {
         this.context = context.getApplicationContext();
@@ -170,6 +172,7 @@ final class LinuxRuntime {
     private void writeLauncherPath(File exe) throws Exception {
         chmod(exe);
         chmod(new File(exe.getParentFile(), "chrome-sandbox"));
+        chmod(new File(exe.getParentFile(), "bin/antigravity-ide"));
         java.nio.file.Path rootPath = rootfs.toPath().toAbsolutePath().normalize();
         java.nio.file.Path exePath = exe.toPath().toAbsolutePath().normalize();
         String relative = rootPath.relativize(exePath).toString().replace(File.separatorChar, '/');
@@ -266,11 +269,91 @@ final class LinuxRuntime {
         progress.accept("Antigravity 已启动。");
     }
 
+    /** 以 serve-web 方式在后台运行 Antigravity，并返回可直接在手机浏览器打开的地址。 */
+    String startAntigravityWeb(Consumer<String> progress) throws Exception {
+        prepareProot();
+        if (!isLinuxInstalled()) throw new IllegalStateException("请先安装 Linux 运行时。");
+        if (!isAntigravityInstalled()) throw new IllegalStateException("请先下载 Antigravity。");
+        if (webProcess != null && webProcess.isAlive() && webUrl != null) {
+            progress.accept("Antigravity 网页服务已在运行：" + webUrl);
+            return webUrl;
+        }
+        String script = "set -e; export HOME=/root XDG_RUNTIME_DIR=/tmp/runtime-root; "
+                + "mkdir -p /root/.cache /root/.config /tmp/runtime-root; chmod 700 /tmp/runtime-root; "
+                + "APP=\"$(cat /opt/antigravity/launcher-path 2>/dev/null)\"; "
+                + "if [ ! -x \"$APP\" ]; then APP=\"/opt/antigravity/Antigravity IDE/antigravity-ide\"; fi; "
+                + "BIN=\"$(dirname \"$APP\")/bin/antigravity-ide\"; if [ ! -x \"$BIN\" ]; then BIN=\"$APP\"; fi; "
+                + "echo \"[serve-web] 启动: $BIN serve-web\"; "
+                + "exec \"$BIN\" serve-web --accept-server-license-terms --disable-telemetry";
+        Process process = startProot(script);
+        webProcess = process;
+        File log = new File(baseDir, "web.log");
+        final Object lock = new Object();
+        final String[] found = {null};
+        Thread output = new Thread(() -> streamProcessCollectUrl(process, progress, log, url -> {
+            synchronized (lock) { if (found[0] == null) { found[0] = url; lock.notifyAll(); } }
+        }), "antigravity-serve-web-log");
+        output.setDaemon(true);
+        output.start();
+        long deadline = System.currentTimeMillis() + 60000L;
+        synchronized (lock) {
+            while (found[0] == null && process.isAlive() && System.currentTimeMillis() < deadline) {
+                lock.wait(500L);
+            }
+        }
+        if (found[0] == null) {
+            if (!process.isAlive())
+                throw new IllegalStateException("Antigravity 网页服务已退出，详见 /sdcard/AntigravityM153/install.log");
+            progress.accept("未从输出解析到访问地址，尝试默认 127.0.0.1:8000");
+            found[0] = "http://127.0.0.1:8000/";
+        }
+        if (found[0].contains("//0.0.0.0")) found[0] = found[0].replace("//0.0.0.0", "//127.0.0.1");
+        webUrl = found[0];
+        progress.accept("Antigravity 网页服务就绪：" + webUrl);
+        return webUrl;
+    }
+
+    private void streamProcessCollectUrl(Process process, Consumer<String> progress,
+                                         File logFile, Consumer<String> onUrl) {
+        java.util.regex.Pattern urlPattern = java.util.regex.Pattern.compile(
+                "https?://(?:127\\.0\\.0\\.1|localhost|0\\.0\\.0\\.0)[^\\s\"'<>]*",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.io.Writer log = null;
+        try {
+            if (logFile != null) {
+                File parent = logFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                log = new java.io.OutputStreamWriter(new FileOutputStream(logFile, false), java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) { }
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String clean = line.replaceAll("\\u001b\\[[0-9;]*m", "");
+                if (log != null) { try { log.write(clean); log.write("\n"); log.flush(); } catch (Exception ignored) { } }
+                String trimmed = clean.trim();
+                if (!trimmed.isEmpty()) progress.accept(trimmed.length() > 180 ? trimmed.substring(0, 180) : trimmed);
+                java.util.regex.Matcher matcher = urlPattern.matcher(clean);
+                if (matcher.find()) {
+                    String url = matcher.group();
+                    while (url.endsWith(".") || url.endsWith(",") || url.endsWith(")")) url = url.substring(0, url.length() - 1);
+                    onUrl.accept(url);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (log != null) { try { log.flush(); log.close(); } catch (Exception ignored) { } }
+        }
+    }
+
     void stopDesktop() {
         killProcess(xServerProcess);
         xServerProcess = null;
         killProcess(desktopProcess);
         desktopProcess = null;
+        killProcess(webProcess);
+        webProcess = null;
+        webUrl = null;
     }
 
     private static void killProcess(Process process) {
