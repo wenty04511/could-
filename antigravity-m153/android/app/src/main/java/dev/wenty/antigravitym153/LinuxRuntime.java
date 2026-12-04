@@ -61,7 +61,7 @@ final class LinuxRuntime {
 
     boolean isAntigravityInstalled() {
         File marker = new File(rootfs, "opt/antigravity/launcher-path");
-        return marker.isFile();
+        return marker.isFile() && marker.length() > 0;
     }
 
     void installLinux(Consumer<String> progress) throws Exception {
@@ -123,16 +123,71 @@ final class LinuxRuntime {
     void installAntigravity(Consumer<String> progress) throws Exception {
         prepareProot();
         if (!isLinuxInstalled()) throw new IllegalStateException("请先安装 Linux 桌面。");
+        File appDir = new File(rootfs, "opt/antigravity");
+        // 上一版可能已经把 IDE 解压好，只是启动路径没写对。直接复用，避免重复下载。
+        File existing = findAntigravityExecutable(appDir);
+        if (existing != null) {
+            writeLauncherPath(existing);
+            progress.accept("检测到已解压的 Antigravity，已写入启动路径（跳过重复下载）。");
+            progress.accept("Antigravity 安装完成。首次登录需要网络连接。");
+            return;
+        }
         File archive = new File(baseDir, "antigravity-ide-arm64.tar.gz");
         download(ANTIGRAVITY_URL, archive, null, progress, "下载 Google Antigravity Linux ARM64");
-        File appDir = new File(rootfs, "opt/antigravity");
         deleteTree(appDir);
         if (!appDir.mkdirs()) throw new IllegalStateException("无法创建 Antigravity 安装目录");
         progress.accept("解压 Antigravity…");
         extractTarGz(archive, appDir, progress);
         archive.delete();
-        runAndWait("find /opt/antigravity -type f -name antigravity -print -quit > /opt/antigravity/launcher-path && test -s /opt/antigravity/launcher-path", progress, 5, TimeUnit.MINUTES);
+        File exe = findAntigravityExecutable(appDir);
+        if (exe == null) throw new IllegalStateException("解压后未找到 Antigravity 可执行文件 antigravity-ide");
+        writeLauncherPath(exe);
         progress.accept("Antigravity 安装完成。首次登录需要网络连接。");
+    }
+
+    /**
+     * 在解压目录里定位真正的 Electron 主程序 antigravity-ide。
+     * 官方包的顶层目录名带空格（"Antigravity IDE"），所以不能只按固定路径找。
+     * 优先取安装根目录下的主程序，其次取一层子目录下的同名可执行文件。
+     */
+    private File findAntigravityExecutable(File appDir) {
+        if (appDir == null || !appDir.isDirectory()) return null;
+        File direct = new File(appDir, "antigravity-ide");
+        if (direct.isFile()) return direct;
+        File[] kids = appDir.listFiles();
+        if (kids != null) {
+            for (File kid : kids) {
+                if (kid.isDirectory()) {
+                    File exe = new File(kid, "antigravity-ide");
+                    if (exe.isFile()) return exe;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 把可执行文件在容器内的绝对路径写入 launcher-path，并确保有执行权限。 */
+    private void writeLauncherPath(File exe) throws Exception {
+        chmod(exe);
+        chmod(new File(exe.getParentFile(), "chrome-sandbox"));
+        java.nio.file.Path rootPath = rootfs.toPath().toAbsolutePath().normalize();
+        java.nio.file.Path exePath = exe.toPath().toAbsolutePath().normalize();
+        String relative = rootPath.relativize(exePath).toString().replace(File.separatorChar, '/');
+        String prootPath = "/" + relative;
+        writeText(new File(rootfs, "opt/antigravity/launcher-path"), prootPath);
+        progressLog("Antigravity 启动路径：" + prootPath);
+    }
+
+    private void progressLog(String message) {
+        // 供安装流程之外的诊断使用；这里只写磁盘日志文件。
+        try {
+            File log = new File(baseDir, "install.log");
+            File parent = log.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (FileOutputStream out = new FileOutputStream(log, true)) {
+                out.write((message + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) { }
     }
 
     /** Starts the built-in Xlorie X server as a separate app_process child. */
@@ -194,10 +249,11 @@ final class LinuxRuntime {
         if (desktopProcess != null && desktopProcess.isAlive()) return;
 
         String script = "set -e; export DISPLAY=" + DISPLAY + " HOME=/root XDG_RUNTIME_DIR=/tmp/runtime-root; "
-                + "mkdir -p /root/.cache /tmp/runtime-root; chmod 700 /tmp/runtime-root; "
-                + "APP=\"$(cat /opt/antigravity/launcher-path)\"; "
-                + "if [ ! -x \"$APP\" ]; then APP=\"/opt/antigravity$APP\"; fi; "
-                + "exec \"$APP\" --no-sandbox --disable-gpu --disable-dev-shm-usage --disable-software-rasterizer";
+                + "mkdir -p /root/.cache /tmp/runtime-root /root/.config; chmod 700 /tmp/runtime-root; "
+                + "APP=\"$(cat /opt/antigravity/launcher-path 2>/dev/null)\"; "
+                + "if [ ! -x \"$APP\" ]; then APP=\"/opt/antigravity/Antigravity IDE/antigravity-ide\"; fi; "
+                + "export ELECTRON_DISABLE_SANDBOX=1; "
+                + "exec \"$APP\" --no-sandbox --disable-gpu --disable-dev-shm-usage --disable-software-rasterizer --user-data-dir=/root/.config/antigravity-ide";
         Process startedProcess = startProot(script);
         desktopProcess = startedProcess;
         File log = new File(baseDir, "antigravity.log");
