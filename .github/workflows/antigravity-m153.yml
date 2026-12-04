@@ -39,9 +39,9 @@ jobs:
           export NDK="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
           export REPO_ARTIFACT_DIR="$GITHUB_WORKSPACE/antigravity-m153/android/app/src/main/jniLibs/arm64-v8a"
           tools/build-static-aarch64.sh
-          cp dist/aarch64/proot "$REPO_ARTIFACT_DIR/libproot.so"
-          cp dist/aarch64/loader "$REPO_ARTIFACT_DIR/libloader.so"
-          cp dist/aarch64/loader32 "$REPO_ARTIFACT_DIR/libloader32.so"
+          mv "$REPO_ARTIFACT_DIR/proot" "$REPO_ARTIFACT_DIR/libproot.so"
+          mv "$REPO_ARTIFACT_DIR/loader" "$REPO_ARTIFACT_DIR/libloader.so"
+          mv "$REPO_ARTIFACT_DIR/loader32" "$REPO_ARTIFACT_DIR/libloader32.so"
 
       - name: Bundle noVNC viewer assets
         run: |
