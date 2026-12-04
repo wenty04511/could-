@@ -308,16 +308,36 @@ final class LinuxRuntime {
                 if (entries % 15000 == 0) progress.accept("解压 Linux 文件系统：" + entries + " 个文件…");
             }
         }
-        for (TarArchiveEntry entry : hardLinks) {
-            java.nio.file.Path outputPath = root.resolve(entry.getName()).normalize();
-            java.nio.file.Path sourcePath = root.resolve(entry.getLinkName()).normalize();
-            if (!outputPath.startsWith(root) || !sourcePath.startsWith(root)) throw new IllegalStateException("压缩包硬链接越界。");
-            File output = outputPath.toFile();
-            File source = sourcePath.toFile();
-            if (source.exists()) {
-                ensureDirectory(root, outputPath.getParent());
-                Os.link(source.getAbsolutePath(), output.getAbsolutePath());
+        List<TarArchiveEntry> pendingLinks = new ArrayList<>(hardLinks);
+        boolean copied;
+        do {
+            copied = false;
+            List<TarArchiveEntry> unresolved = new ArrayList<>();
+            for (TarArchiveEntry entry : pendingLinks) {
+                String name = entry.getName().replaceFirst("^\\./", "");
+                String targetName = entry.getLinkName().replaceFirst("^\\./", "");
+                java.nio.file.Path outputPath = root.resolve(name).normalize();
+                java.nio.file.Path sourcePath = targetName.startsWith("/")
+                        ? root.resolve(targetName.replaceFirst("^/", "")).normalize()
+                        : root.resolve(targetName).normalize();
+                if (!outputPath.startsWith(root) || !sourcePath.startsWith(root)) throw new IllegalStateException("压缩包硬链接越界。");
+                if (!java.nio.file.Files.isRegularFile(sourcePath)) {
+                    unresolved.add(entry);
+                    continue;
+                }
+                java.nio.file.Path parent = ensureDirectory(root, outputPath.getParent());
+                java.nio.file.Path output = parent.resolve(outputPath.getFileName());
+                if (!sourcePath.equals(output)) {
+                    java.nio.file.Files.copy(sourcePath, output,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
+                }
+                copied = true;
             }
+            pendingLinks = unresolved;
+        } while (copied && !pendingLinks.isEmpty());
+        if (!pendingLinks.isEmpty()) {
+            throw new java.io.IOException("Debian 镜像中有硬链接目标不存在：" + pendingLinks.get(0).getLinkName());
         }
     }
 
