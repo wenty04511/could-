@@ -138,14 +138,23 @@ final class LinuxRuntime {
 
     private void runAndWait(String command, Consumer<String> progress, long timeout, TimeUnit unit) throws Exception {
         Process process = startProot(command);
-        Thread output = new Thread(() -> streamProcess(process, progress), "antigravity-linux-install-log");
+        java.util.ArrayDeque<String> tail = new java.util.ArrayDeque<>();
+        File logFile = new File(baseDir, "install.log");
+        Thread output = new Thread(() -> streamProcess(process, progress, tail, logFile), "antigravity-linux-install-log");
         output.setDaemon(true);
         output.start();
         if (!process.waitFor(timeout, unit)) {
             process.destroyForcibly();
-            throw new IllegalStateException("Linux 桌面软件安装超时。");
+            throw new IllegalStateException("Linux 桌面软件安装超时，详见日志 " + logFile.getAbsolutePath());
         }
-        if (process.exitValue() != 0) throw new IllegalStateException("Linux 桌面安装失败，退出码 " + process.exitValue());
+        try { output.join(3000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        if (process.exitValue() != 0) {
+            String details;
+            synchronized (tail) { details = String.join("\n", tail); }
+            throw new IllegalStateException("Linux 桌面安装失败，退出码 " + process.exitValue()
+                    + "。详细日志：" + logFile.getAbsolutePath()
+                    + (details.isEmpty() ? "" : "\n最后输出：\n" + details));
+        }
     }
 
     private Process startProot(String shellCommand) throws Exception {
@@ -154,6 +163,7 @@ final class LinuxRuntime {
         args.add(new File(nativeLibraryDir, "libproot.so").getAbsolutePath());
         args.add("-0");
         args.add("--kill-on-exit");
+        args.add("--link2symlink");
         args.add("-r"); args.add(rootfs.getAbsolutePath());
         args.add("-b"); args.add("/dev");
         args.add("-b"); args.add("/proc");
@@ -175,13 +185,31 @@ final class LinuxRuntime {
     }
 
     private void streamProcess(Process process, Consumer<String> progress) {
+        streamProcess(process, progress, null, null);
+    }
+
+    private void streamProcess(Process process, Consumer<String> progress,
+                               java.util.ArrayDeque<String> tail, File logFile) {
+        java.io.Writer log = null;
+        try {
+            if (logFile != null) {
+                File parent = logFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                log = new java.io.OutputStreamWriter(new FileOutputStream(logFile, false), java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) { }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (log != null) { try { log.write(line); log.write("\n"); } catch (Exception ignored) { } }
+                if (tail != null) { synchronized (tail) { tail.addLast(line); while (tail.size() > 40) tail.removeFirst(); } }
                 String trimmed = line.trim();
                 if (!trimmed.isEmpty()) progress.accept(trimmed.length() > 180 ? trimmed.substring(0, 180) : trimmed);
             }
-        } catch (Exception ignored) { }
+        } catch (Exception ignored) {
+        } finally {
+            if (log != null) { try { log.flush(); log.close(); } catch (Exception ignored) { } }
+        }
     }
 
     private void prepareProot() throws Exception {
