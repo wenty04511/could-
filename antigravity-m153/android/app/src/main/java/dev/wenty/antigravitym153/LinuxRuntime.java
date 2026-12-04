@@ -1,6 +1,8 @@
 package dev.wenty.antigravitym153;
 
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.system.Os;
 
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -49,6 +51,7 @@ final class LinuxRuntime {
     private volatile Process xServerProcess;
     private volatile Process webProcess;
     private volatile String webUrl;
+    private volatile Thread browserWatcher;
 
     LinuxRuntime(Context context) {
         this.context = context.getApplicationContext();
@@ -244,6 +247,86 @@ final class LinuxRuntime {
         try { Os.chmod(x11unix.getAbsolutePath(), 0777); } catch (Exception ignored) {}
     }
 
+    /**
+     * Installs an xdg-open shim inside the container that forwards browser URLs
+     * to a file the app watches. Electron's shell.openExternal uses xdg-open on
+     * Linux, so a Google sign-in URL ends up opening in the phone's real browser
+     * instead of failing with "no browser" inside the bare Linux desktop.
+     */
+    void installBrowserBridge(Consumer<String> progress) throws Exception {
+        File tmp = new File(rootfs, "tmp");
+        if (!tmp.exists() && !tmp.mkdirs()) throw new IllegalStateException("无法创建容器 /tmp");
+        String script = String.join("\n",
+            "#!/bin/sh",
+            "# Written by AntigravityM153: forward http(s) URLs to the Android browser.",
+            "flag=/tmp/ag-open-url",
+            "for arg in \"$@\"; do",
+            "  case \"$arg\" in",
+            "    http://*|https://*)",
+            "      case \"$arg\" in",
+            "        *changelog*|*release-notes*) : ;;",
+            "        *) printf '%s' \"$arg\" > \"$flag\" ;;",
+            "      esac",
+            "      exit 0 ;;",
+            "  esac",
+            "done",
+            "exit 0");
+        File[] targets = {
+            new File(rootfs, "usr/local/bin/xdg-open"),
+            new File(rootfs, "usr/local/bin/gio"),
+            new File(rootfs, "usr/local/bin/sensible-browser"),
+        };
+        for (File target : targets) {
+            writeText(target, script);
+            chmod(target);
+        }
+        progress.accept("已配置浏览器登录桥（xdg-open → 手机浏览器）。");
+    }
+
+    /**
+     * Polls the URL file written by the xdg-open shim and opens each URL in the
+     * phone's default browser. Runs as a daemon so it stops with the app.
+     */
+    void startBrowserWatcher(Consumer<String> progress) {
+        if (browserWatcher != null && browserWatcher.isAlive()) return;
+        final File flag = new File(rootfs, "tmp/ag-open-url");
+        Thread watcher = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(700L);
+                    if (!flag.isFile() || flag.length() == 0) continue;
+                    String url = readText(flag).trim();
+                    //noinspection ResultOfMethodCallIgnored
+                    flag.delete();
+                    if (url.isEmpty()) continue;
+                    progress.accept("正在用手机浏览器打开登录页…");
+                    openInAndroidBrowser(url);
+                } catch (InterruptedException e) {
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "ag-browser-watcher");
+        watcher.setDaemon(true);
+        browserWatcher = watcher;
+        watcher.start();
+    }
+
+    private void openInAndroidBrowser(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+        } catch (Throwable t) {
+            progressLog("打开浏览器失败：" + t);
+        }
+    }
+
+    private static String readText(File file) throws Exception {
+        byte[] data = java.nio.file.Files.readAllBytes(file.toPath());
+        return new String(data, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     /** Runs Antigravity itself inside proot against the running X server. */
     void startAntigravity(Consumer<String> progress) throws Exception {
         prepareProot();
@@ -347,6 +430,7 @@ final class LinuxRuntime {
     }
 
     void stopDesktop() {
+        if (browserWatcher != null) { browserWatcher.interrupt(); browserWatcher = null; }
         killProcess(xServerProcess);
         xServerProcess = null;
         killProcess(desktopProcess);
