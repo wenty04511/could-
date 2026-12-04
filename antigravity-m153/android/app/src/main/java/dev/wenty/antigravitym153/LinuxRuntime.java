@@ -286,8 +286,10 @@ final class LinuxRuntime {
                             : linkParent.resolve(linkTarget).normalize();
                     if (!resolvedTarget.startsWith(root)) throw new IllegalStateException("压缩包符号链接越界。");
                     java.nio.file.Path relativeTarget = linkParent.relativize(resolvedTarget);
+                    String linkValue = relativeTarget.toString();
+                    if (linkValue.isEmpty()) linkValue = ".";
                     try {
-                        Os.symlink(relativeTarget.toString(), linkPath.toString());
+                        Os.symlink(linkValue, linkPath.toString());
                     } catch (android.system.ErrnoException e) {
                         throw new java.io.IOException("创建符号链接失败：" + name + " -> " + entry.getLinkName() + "（父目录 " + linkParent + "）", e);
                     }
