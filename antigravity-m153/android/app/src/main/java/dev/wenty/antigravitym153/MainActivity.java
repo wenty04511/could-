@@ -100,7 +100,8 @@ public final class MainActivity extends Activity {
             try {
                 workItem.run();
             } catch (Exception e) {
-                report("出错：" + e.getMessage());
+                String message = e.getMessage();
+                report("出错：" + (message == null || message.trim().isEmpty() ? e.getClass().getSimpleName() : message));
             } finally {
                 main.post(() -> setBusy(false));
             }
