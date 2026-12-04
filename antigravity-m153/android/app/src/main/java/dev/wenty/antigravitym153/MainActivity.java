@@ -134,6 +134,11 @@ public final class MainActivity extends Activity {
         runtime.startBrowserWatcher(this::report);
         report("启动 X 服务器…");
         runtime.startXServer(this::report);
+        try {
+            runtime.startWindowManager(this::report);
+        } catch (Exception wmError) {
+            report("窗口管理器未能启动（将不最大化铺满）：" + wmError.getMessage());
+        }
 
         // Bring up the display window before launching the client so the X server
         // has a surface (and therefore a real framebuffer size) to draw into.

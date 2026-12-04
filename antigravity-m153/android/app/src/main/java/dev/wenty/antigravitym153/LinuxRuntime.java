@@ -37,7 +37,8 @@ final class LinuxRuntime {
             + "libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 "
             + "libsecret-1-0 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 "
             + "libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 libxss1 "
-            + "libxtst6 fonts-liberation ca-certificates xdg-utils xkb-data";
+            + "libxtst6 fonts-liberation ca-certificates xdg-utils xkb-data "
+            + "matchbox-window-manager wmctrl x11-utils";
 
     // Display number used by the built-in Xlorie X server. The socket lives at
     // <rootfs>/tmp/.X11-unix/X0, which is exactly /tmp/.X11-unix/X0 inside proot.
@@ -52,6 +53,7 @@ final class LinuxRuntime {
     private volatile Process webProcess;
     private volatile String webUrl;
     private volatile Thread browserWatcher;
+    private volatile Process wmProcess;
 
     LinuxRuntime(Context context) {
         this.context = context.getApplicationContext();
@@ -327,6 +329,46 @@ final class LinuxRuntime {
         return new String(data, java.nio.charset.StandardCharsets.UTF_8);
     }
 
+    /**
+     * Starts a lightweight window manager (matchbox) on the built-in X server and
+     * keeps the Antigravity window forced to fullscreen. Without a window manager
+     * the Electron window stays at its own 1200x800 size in the middle of the
+     * black root window, which is what "not filling the screen / no rotation"
+     * looked like. With a WM, fullscreen windows follow the X screen size, so when
+     * the phone rotates (which re-sizes the X screen) the view re-fills.
+     */
+    void startWindowManager(Consumer<String> progress) throws Exception {
+        if (wmProcess != null && wmProcess.isAlive()) return;
+        if (!isLinuxInstalled()) throw new IllegalStateException("请先安装 Linux 运行时。");
+        File wm = new File(rootfs, "usr/bin/matchbox-window-manager");
+        if (!wm.isFile()) {
+            progress.accept("首次需要安装窗口管理器（用于自动最大化铺满）…");
+            String install = "set -e; export DEBIAN_FRONTEND=noninteractive; "
+                    + "apt-get update || true; "
+                    + "apt-get install -y --no-install-recommends matchbox-window-manager wmctrl";
+            runAndWait(install, progress, 20, TimeUnit.MINUTES);
+        }
+        if (!wm.isFile()) throw new IllegalStateException("窗口管理器安装失败，请重新点“1 · 安装 Debian Linux 运行时”后再试。");
+
+        String script = "set -e; export DISPLAY=" + DISPLAY + "; "
+                + "matchbox-window-manager >/tmp/ag-wm.log 2>&1 & "
+                + "sleep 1; "
+                + "while true; do "
+                + "  wmctrl -r 'Antigravity IDE' -b add,fullscreen >/dev/null 2>&1 || true; "
+                + "  sleep 2; "
+                + "done";
+        Process process = startProot(script);
+        wmProcess = process;
+        File log = new File(baseDir, "wm.log");
+        Thread output = new Thread(() -> streamProcess(process, progress, null, log), "antigravity-wm-log");
+        output.setDaemon(true);
+        output.start();
+        Thread.sleep(1500);
+        if (!process.isAlive())
+            throw new IllegalStateException("窗口管理器启动失败，详见日志 " + log.getAbsolutePath());
+        progress.accept("窗口管理器已启动（自动铺满全屏）。");
+    }
+
     /** Runs Antigravity itself inside proot against the running X server. */
     void startAntigravity(Consumer<String> progress) throws Exception {
         prepareProot();
@@ -350,6 +392,11 @@ final class LinuxRuntime {
         if (!startedProcess.isAlive())
             throw new IllegalStateException("Antigravity 未能启动，详见日志 " + log.getAbsolutePath());
         progress.accept("Antigravity 已启动。");
+        try {
+            Process diag = startProot("echo WMCTRL; wmctrl -lG 2>/dev/null || true; echo XDPY; xdpyinfo 2>/dev/null | grep -Ei 'dimensions|resolution' || true");
+            streamProcess(diag, progress, null, new File(baseDir, "wm-diag.log"));
+            diag.waitFor(6, TimeUnit.SECONDS);
+        } catch (Throwable ignored) { }
     }
 
     /** 以 serve-web 方式在后台运行 Antigravity，并返回可直接在手机浏览器打开的地址。 */
@@ -438,6 +485,8 @@ final class LinuxRuntime {
         killProcess(webProcess);
         webProcess = null;
         webUrl = null;
+        killProcess(wmProcess);
+        wmProcess = null;
     }
 
     private static void killProcess(Process process) {
