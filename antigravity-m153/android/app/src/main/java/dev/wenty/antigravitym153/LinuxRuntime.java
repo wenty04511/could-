@@ -181,6 +181,10 @@ final class LinuxRuntime {
         builder.environment().put("ANDROID_ROOT", "/system");
         builder.environment().put("PROOT_LOADER", new File(nativeLibraryDir, "libloader.so").getAbsolutePath());
         builder.environment().put("PROOT_LOADER_32", new File(nativeLibraryDir, "libloader32.so").getAbsolutePath());
+        File prootTmp = new File(baseDir, "proot-tmp");
+        if (!prootTmp.exists()) prootTmp.mkdirs();
+        builder.environment().put("PROOT_TMP_DIR", prootTmp.getAbsolutePath());
+        builder.environment().put("TMPDIR", prootTmp.getAbsolutePath());
         return builder.start();
     }
 
