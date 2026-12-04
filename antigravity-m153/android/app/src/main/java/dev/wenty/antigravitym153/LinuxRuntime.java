@@ -277,15 +277,20 @@ final class LinuxRuntime {
                 if (entry.isDirectory()) {
                     ensureDirectory(root, outputPath);
                 } else if (entry.isSymbolicLink()) {
-                    ensureDirectory(root, outputPath.getParent());
-                    java.nio.file.Files.deleteIfExists(outputPath);
+                    java.nio.file.Path linkParent = ensureDirectory(root, outputPath.getParent());
+                    java.nio.file.Path linkPath = linkParent.resolve(outputPath.getFileName());
+                    java.nio.file.Files.deleteIfExists(linkPath);
                     java.nio.file.Path linkTarget = java.nio.file.Paths.get(entry.getLinkName());
                     java.nio.file.Path resolvedTarget = linkTarget.isAbsolute()
                             ? root.resolve(linkTarget.toString().replaceFirst("^/", "")).normalize()
-                            : outputPath.getParent().resolve(linkTarget).normalize();
+                            : linkParent.resolve(linkTarget).normalize();
                     if (!resolvedTarget.startsWith(root)) throw new IllegalStateException("压缩包符号链接越界。");
-                    java.nio.file.Path relativeTarget = outputPath.getParent().relativize(resolvedTarget);
-                    Os.symlink(relativeTarget.toString(), output.getAbsolutePath());
+                    java.nio.file.Path relativeTarget = linkParent.relativize(resolvedTarget);
+                    try {
+                        Os.symlink(relativeTarget.toString(), linkPath.toString());
+                    } catch (android.system.ErrnoException e) {
+                        throw new java.io.IOException("创建符号链接失败：" + name + " -> " + entry.getLinkName() + "（父目录 " + linkParent + "）", e);
+                    }
                 } else if (entry.isLink()) {
                     hardLinks.add(entry);
                 } else if (entry.isFile()) {
@@ -367,10 +372,18 @@ final class LinuxRuntime {
     }
 
     private static String errorMessage(Throwable error) {
+        StringBuilder result = new StringBuilder();
         Throwable current = error;
-        while (current.getCause() != null && current.getCause() != current) current = current.getCause();
-        String message = current.getMessage();
-        return message == null || message.trim().isEmpty() ? current.getClass().getSimpleName() : message;
+        int depth = 0;
+        while (current != null && depth++ < 4) {
+            String message = current.getMessage();
+            if (result.length() > 0) result.append("; ");
+            result.append(message == null || message.trim().isEmpty() ? current.getClass().getSimpleName() : message);
+            Throwable cause = current.getCause();
+            if (cause == current) break;
+            current = cause;
+        }
+        return result.toString();
     }
 
     private static String formatBytes(long count) {
